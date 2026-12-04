@@ -88,6 +88,10 @@ pub struct SubRequestConnector<C: Connector = backend::Connector> {
     /// The configured concurrency limit, retained for error reporting.
     pub(super) configured_max_connections: Option<usize>,
 
+    /// Whether an exchange waits for a busy admission slot. A background
+    /// caller turns this off so it never delays callers on the request path.
+    pub(super) admission_waits: bool,
+
     /// Per-peer circuit breaker registry.
     pub(super) circuit_breakers: Option<Arc<CircuitBreakerRegistry>>,
 }
@@ -125,6 +129,35 @@ impl SubRequestConnector {
             opts.max_connections,
             opts.circuit_breaker,
         )
+    }
+
+    /// A connector over a new connection pool that keeps this one's admission
+    /// semaphore and circuit breakers, so exchanges through either count
+    /// against one `max_connections`. For a caller whose runtime cannot drive
+    /// a connection pooled by another runtime. A connector built
+    /// [`for_validation`](Self::for_validation) stays offline.
+    ///
+    /// ```
+    /// use praxis_core::subrequest::SubRequestConnector;
+    /// praxis_tls::provider::install(); // required before any connector is built
+    ///
+    /// let shared = SubRequestConnector::new(64, Some(8));
+    /// let separate = shared.with_separate_pool(16);
+    /// assert_eq!(separate.configured_max_connections(), Some(8));
+    /// ```
+    #[must_use]
+    pub fn with_separate_pool(&self, keepalive_pool_size: usize) -> Self {
+        #[cfg(any(feature = "pingora", feature = "hyper"))]
+        let inner = self.inner.with_new_pool(keepalive_pool_size);
+        #[cfg(not(any(feature = "pingora", feature = "hyper")))]
+        let inner = backend::Connector::new(keepalive_pool_size);
+        Self {
+            inner: Arc::new(inner),
+            admission: self.admission.clone(),
+            configured_max_connections: self.configured_max_connections,
+            admission_waits: self.admission_waits,
+            circuit_breakers: self.circuit_breakers.clone(),
+        }
     }
 
     /// Preserve admission and breaker settings without opening the native trust store.
@@ -166,8 +199,52 @@ impl<C: Connector> SubRequestConnector<C> {
             inner: Arc::new(inner),
             admission: max_connections.map(|limit| Arc::new(Semaphore::new(limit))),
             configured_max_connections: max_connections,
+            admission_waits: true,
             circuit_breakers: circuit_breaker.map(|cfg| Arc::new(CircuitBreakerRegistry::new(cfg))),
         }
+    }
+
+    /// This connector, with exchanges that never wait for an admission slot
+    /// and never take the last free one: they take a slot only while another
+    /// stays free, and otherwise fail at once with
+    /// [`SubRequestError::AdmissionUnavailable`]. For background work that
+    /// must not delay callers sharing the `max_connections` budget. Under a
+    /// limit of 1 such an exchange never runs.
+    ///
+    /// ```
+    /// use praxis_core::{
+    ///     egress::{Connector as _, Unavailable},
+    ///     subrequest::SubRequestConnector,
+    /// };
+    ///
+    /// let background = SubRequestConnector::with_connector(Unavailable::new(8), Some(4), None)
+    ///     .without_admission_wait();
+    /// assert_eq!(background.configured_max_connections(), Some(4));
+    /// ```
+    #[must_use]
+    pub fn without_admission_wait(mut self) -> Self {
+        self.admission_waits = false;
+        self
+    }
+
+    /// This connector with circuit breakers of its own, configured as before.
+    /// For background work whose failures, including a call cancelled at its
+    /// deadline, must not open a circuit for request-time calls.
+    ///
+    /// ```
+    /// use praxis_core::{
+    ///     egress::{Connector as _, Unavailable},
+    ///     subrequest::SubRequestConnector,
+    /// };
+    ///
+    /// let background = SubRequestConnector::with_connector(Unavailable::new(8), Some(4), None)
+    ///     .with_own_circuit_breakers();
+    /// assert!(!background.has_circuit_breaker());
+    /// ```
+    #[must_use]
+    pub fn with_own_circuit_breakers(mut self) -> Self {
+        self.circuit_breakers = self.circuit_breakers.map(|registry| Arc::new(registry.fresh()));
+        self
     }
 
     /// Access the underlying egress [`Connector`].
@@ -209,17 +286,36 @@ impl<C: Connector> SubRequestConnector<C> {
     ///
     /// Returns `Ok(Some(permit))` if acquired, `Ok(None)` if no
     /// concurrency limit is configured, or `Err` if the deadline
-    /// expires before a slot opens.
+    /// expires before a slot opens. A connector built
+    /// [`without_admission_wait`](Self::without_admission_wait) does not
+    /// wait at all, and leaves the last free slot to waiting callers.
     ///
     /// # Errors
     ///
     /// Returns [`SubRequestError::AdmissionTimeout`] when the
-    /// semaphore cannot be acquired within the timeout.
+    /// semaphore cannot be acquired within the timeout, or
+    /// [`SubRequestError::AdmissionUnavailable`] when a non-waiting
+    /// connector finds no slot to spare.
     pub async fn try_acquire_permit(&self, timeout: Duration) -> Result<Option<OwnedSemaphorePermit>, SubRequestError> {
         let Some(semaphore) = self.admission.as_ref() else {
             return Ok(None);
         };
         let configured = self.configured_max_connections.unwrap_or(0);
+        if !self.admission_waits {
+            let unavailable = SubRequestError::AdmissionUnavailable {
+                max_connections: configured,
+            };
+            // Keep one slot free for callers that wait. Another exchange can
+            // take a slot between the check and the acquire, so this can
+            // leave none free, but only by racing a caller that found one.
+            if semaphore.available_permits() < 2 {
+                return Err(unavailable);
+            }
+            return Arc::clone(semaphore)
+                .try_acquire_owned()
+                .map(Some)
+                .map_err(|_busy| unavailable);
+        }
         match tokio::time::timeout(timeout, Arc::clone(semaphore).acquire_owned()).await {
             Ok(Ok(permit)) => Ok(Some(permit)),
             Ok(Err(_closed)) => Err(SubRequestError::AdmissionTimeout {
@@ -237,6 +333,7 @@ impl<C: Connector> std::fmt::Debug for SubRequestConnector<C> {
         f.debug_struct("SubRequestConnector")
             .field("pool", &std::any::type_name::<C>())
             .field("max_connections", &self.configured_max_connections)
+            .field("admission_waits", &self.admission_waits)
             .field("circuit_breakers", &self.circuit_breakers.is_some())
             .finish()
     }

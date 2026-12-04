@@ -259,6 +259,14 @@ pub enum SubRequestError {
         max_connections: usize,
     },
 
+    /// A connector that does not wait for admission found no slot to spare:
+    /// it never takes the last free one. Nothing was sent.
+    #[error("sub-request admission unavailable (no spare slot of {max_connections}, not waiting)")]
+    AdmissionUnavailable {
+        /// Configured concurrency limit.
+        max_connections: usize,
+    },
+
     /// Failed to connect to the upstream.
     #[error("sub-request connect error: {0}")]
     Connect(String),

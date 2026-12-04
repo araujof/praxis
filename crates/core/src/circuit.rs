@@ -506,6 +506,11 @@ impl CircuitBreakerRegistry {
         self.breakers.get(peer).is_none_or(|cb| cb.precheck())
     }
 
+    /// A registry with this one's configuration and no breakers yet.
+    pub(crate) fn fresh(&self) -> Self {
+        Self::new(self.config.clone())
+    }
+
     /// Attempt to acquire a circuit token for a peer. Creates the
     /// breaker on first access.
     pub fn try_acquire(&self, peer: PeerKey) -> CircuitCheck {
