@@ -177,8 +177,8 @@
 //! See [Vault delegation recipes].
 //!
 //! Vault delegation is separate from the `secrets:` registry, for which
-//! the filter registers the `env` provider, `vault` when Policy's Vault
-//! backend is compiled in, and the kinds a host adds with
+//! the filter registers the `env` and `file` providers, `vault` when Policy's
+//! Vault backend is compiled in, and the kinds a host adds with
 //! [`register_secret_provider_factory`].
 //!
 //! # Header assertions
@@ -345,14 +345,43 @@ struct HostRegistrations {
     plugins: Vec<(String, PolicyPluginFactoryFn)>,
     /// Host secret provider factories, by kind.
     secret_providers: Vec<(String, PolicySecretProviderFactoryFn)>,
+    /// [`HOST_REGISTRATION_GENERATION`] when the copy was taken.
+    generation: u64,
+}
+
+/// Bumped by every host plugin or secret provider registration, so a
+/// replaced factory gives an unchanged policy a fresh admission key.
+static HOST_REGISTRATION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record a host registration; called while the registry's write lock is held.
+fn bump_host_generation() {
+    HOST_REGISTRATION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(test, feature = "policy-builtins"))]
+thread_local! {
+    /// A generation this thread's snapshots report instead of the counter,
+    /// so a test's admission key ignores registrations by other tests.
+    static PINNED_GENERATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pin the generation this thread's snapshots report, or unpin with `None`.
+#[cfg(all(test, feature = "policy-builtins"))]
+fn pin_host_generation(generation: Option<u64>) {
+    PINNED_GENERATION.set(generation);
 }
 
 impl HostRegistrations {
     /// Copy the current registrations.
     fn snapshot() -> Self {
+        // Read first: registrations up to this generation are in the copy.
+        let generation = HOST_REGISTRATION_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(all(test, feature = "policy-builtins"))]
+        let generation = PINNED_GENERATION.get().unwrap_or(generation);
         Self {
             plugins: host_plugins::host_plugin_makers(),
             secret_providers: host_secret_providers::host_secret_provider_makers(),
+            generation,
         }
     }
 

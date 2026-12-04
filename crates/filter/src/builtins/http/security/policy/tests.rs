@@ -4811,29 +4811,46 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
     );
 }
 
-/// PPE's `file` provider checks `base_dir` containment by re-resolving the
-/// path after opening it, which a symlink swap can defeat, so it stays
-/// unregistered.
+/// A `kind: file` provider body confined to `base_dir`, for
+/// [`write_secret_assertion_config`].
+fn file_provider(base_dir: &std::path::Path) -> String {
+    format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_backed_secret_is_refused_at_load() {
-    let (_dir, path) = write_secret_assertion_config("file", "upstream.key");
-    let registry = FilterRegistry::with_builtins().with_validation_only(true);
-    let offline = registry
-        .build_policy(&policy_filter_config(&path))
-        .err()
-        .expect("validation must reject file providers");
-    let err = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a `file` provider must not load");
-    assert!(
-        offline.to_string().contains("not registered"),
-        "expected the 'not registered' diagnostic"
+async fn a_file_backed_secret_loads_and_resolves() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("upstream.key"), "file-secret\n").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(secrets.path()), "upstream.key");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "the file's bytes, less the trailing newline, are asserted"
     );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("`file`") && msg.contains("not registered"),
-        "the error must name the unregistered kind"
-    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_symlinked_outside_base_dir_is_refused() {
+    let root = TempDir::new().expect("create tempdir");
+    let base = root.path().join("secrets");
+    std::fs::create_dir(&base).expect("create base_dir");
+    std::fs::write(root.path().join("outside.key"), "outside").expect("write outside file");
+    std::os::unix::fs::symlink("../outside.key", base.join("upstream.key")).expect("symlink");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(&base), "upstream.key");
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a secret leaving `base_dir` must not load")
+        .to_string();
+    assert!(message.contains("base_dir"), "the error names the containment");
+    assert!(!message.contains("outside"), "the error must not echo the file");
 }
 
 /// A `kind: vault` provider body for [`write_secret_assertion_config`], which
@@ -4876,7 +4893,8 @@ fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
 use std::sync::atomic::AtomicBool;
 
 use ppe::praxis_policy_core::secrets::{
-    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, backends::EnvSecretProviderFactory,
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, SecretsHealth,
+    backends::EnvSecretProviderFactory,
 };
 
 use super::register_secret_provider_factory;
@@ -4932,6 +4950,455 @@ fn host_secret_providers_survive_a_rebuild() {
             "the {build} build must accept the host kind"
         );
     }
+}
+
+#[test]
+fn a_provider_blocked_in_synchronous_io_fails_construction_at_the_deadline() {
+    let kind = "test-host-blocking-secrets";
+    register_secret_provider_factory(kind, Arc::new(|| Box::new(BlockingSecretProviderFactory)));
+    let (_dir, path) = write_secret_assertion_config(kind, "never-read");
+    let mut config = filter_config(path);
+    config.init_timeout_secs = 1;
+
+    // Build on another thread so a constructor that ignores its deadline
+    // fails this test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let outcome = PolicyFilter::new(config, None).map(drop).map_err(|e| e.to_string());
+        drop(sender.send((outcome, started.elapsed())));
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    release_blocked_secret_reads();
+    builder.join().expect("the construction thread does not panic");
+
+    let Ok((outcome, elapsed)) = result else {
+        panic!("construction must return near the deadline, not when the read ends");
+    };
+    let Err(error) = outcome else {
+        panic!("a blocked secret read must fail construction");
+    };
+    assert!(
+        error.contains("did not return within 1s"),
+        "the error names the init deadline"
+    );
+    // The deadline, its join grace, and room for a loaded scheduler.
+    assert!(
+        elapsed <= std::time::Duration::from_millis(1_000 + 500 + 3_000),
+        "construction fails at the deadline, not long after it"
+    );
+}
+
+/// Released by [`release_blocked_secret_reads`]; [`BlockingSecretProvider`]
+/// blocks its thread until then.
+static BLOCKED_SECRET_READS: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Let every read blocked in [`BlockingSecretProvider`] return.
+fn release_blocked_secret_reads() {
+    let (released, wake) = &BLOCKED_SECRET_READS;
+    *released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    wake.notify_all();
+}
+
+/// A provider that blocks its thread without yielding, like a synchronous
+/// read on a stalled mount.
+struct BlockingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for BlockingSecretProvider {
+    async fn get_secret(&self, _reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let (released, wake) = &BLOCKED_SECRET_READS;
+        let guard = released.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            wake.wait_while(guard, |released| !*released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        Err(SecretError::Backend {
+            reason: "released after the test".to_owned(),
+        })
+    }
+}
+
+/// Builds [`BlockingSecretProvider`].
+struct BlockingSecretProviderFactory;
+
+impl SecretProviderFactory for BlockingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-blocking-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(BlockingSecretProvider))
+    }
+}
+
+#[test]
+fn a_result_arriving_as_the_constructor_times_out_is_dropped_off_the_constructor() {
+    let kind = "test-host-late-secrets";
+    register_secret_provider_factory(kind, Arc::new(|| Box::new(LateSecretProviderFactory)));
+    let (_dir, path) = write_secret_assertion_config(kind, "late-value");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let mut config = filter_config(path.clone());
+    config.init_timeout_secs = 1;
+    late_signals().policy = Some((path, yaml, LATE_GENERATION));
+
+    // Build on another thread so a constructor stuck in the destructor fails
+    // this test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn(move || {
+        super::pin_host_generation(Some(LATE_GENERATION));
+        let outcome = PolicyFilter::new(config, None).map(drop).map_err(|e| e.to_string());
+        drop(sender.send(outcome));
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    let dropping = wait_for_late_drop();
+    late_signals().released = true;
+    LATE_SIGNALS.1.notify_all();
+    builder.join().expect("the construction thread does not panic");
+
+    let Ok(outcome) = result else {
+        panic!("construction must return while the engine's destructor is blocked");
+    };
+    let Err(error) = outcome else {
+        panic!("a result after the deadline must not be installed");
+    };
+    assert!(
+        error.contains("did not return within 1s"),
+        "the error names the init deadline"
+    );
+    assert!(dropping, "the initialization thread drops the rejected engine");
+}
+
+/// The host registration generation the late-result build reports, so
+/// registrations by concurrent tests leave its admission key alone.
+const LATE_GENERATION: u64 = u64::MAX - 1;
+
+/// Coordination between [`a_result_arriving_as_the_constructor_times_out_is_dropped_off_the_constructor`]
+/// and [`LateSecretProvider`].
+#[derive(Default)]
+struct LateSignals {
+    /// The policy, and its registration generation, whose detached
+    /// initialization releases the read.
+    policy: Option<(String, String, u64)>,
+    /// Set once a provider's destructor has started.
+    dropping: bool,
+    /// Lets blocked destructors return.
+    released: bool,
+}
+
+/// Shared by the late-result test and its provider.
+static LATE_SIGNALS: (Mutex<LateSignals>, std::sync::Condvar) = (
+    Mutex::new(LateSignals {
+        policy: None,
+        dropping: false,
+        released: false,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// Wait until a [`LateSecretProvider`] destructor starts; false if none does.
+fn wait_for_late_drop() -> bool {
+    let (signals, wake) = &LATE_SIGNALS;
+    wake.wait_timeout_while(
+        signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        std::time::Duration::from_secs(10),
+        |state| !state.dropping,
+    )
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .0
+    .dropping
+}
+
+/// Lock [`LATE_SIGNALS`].
+fn late_signals() -> std::sync::MutexGuard<'static, LateSignals> {
+    LATE_SIGNALS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A provider whose read returns only once the constructor has detached its
+/// initialization, and whose destructor blocks until the test releases it.
+struct LateSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for LateSecretProvider {
+    async fn get_secret(&self, _reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let (signals, wake) = &LATE_SIGNALS;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut state = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Nothing signals the detach, so check it at a short interval.
+        while std::time::Instant::now() < deadline
+            && state
+                .policy
+                .as_ref()
+                .is_none_or(|(source, yaml, generation)| PolicyFilter::detached_inits(source, yaml, *generation) == 0)
+        {
+            state = wake
+                .wait_timeout(state, std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
+        Ok(zeroize::Zeroizing::new("late-value".to_owned()))
+    }
+}
+
+impl Drop for LateSecretProvider {
+    #[expect(clippy::significant_drop_tightening, reason = "the lock passes into the wait")]
+    fn drop(&mut self) {
+        let (signals, wake) = &LATE_SIGNALS;
+        let mut state = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.dropping = true;
+        wake.notify_all();
+        drop(
+            wake.wait_while(state, |state| !state.released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// Builds [`LateSecretProvider`].
+struct LateSecretProviderFactory;
+
+impl SecretProviderFactory for LateSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-late-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(LateSecretProvider))
+    }
+}
+
+/// Factories the cap refusal test's own build made from its counted
+/// registration.
+static COUNTED_FACTORY_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "one build with its setup and cleanup")]
+fn a_policy_at_its_blocked_init_cap_is_refused_before_any_engine_exists() {
+    const GENERATION: u64 = u64::MAX;
+    let kind = "test-host-counted-secrets";
+    // Every build invokes every registration, so count only this thread's.
+    let owner = std::thread::current().id();
+    register_secret_provider_factory(
+        kind,
+        Arc::new(move || {
+            if std::thread::current().id() == owner {
+                COUNTED_FACTORY_BUILDS.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::new(EchoSecretProviderFactory(kind))
+        }),
+    );
+    let (_dir, path) = write_secret_assertion_config(kind, "never-read");
+    let yaml = std::fs::read_to_string(&path).expect("read the policy");
+    super::pin_host_generation(Some(GENERATION));
+    let stalled = PolicyFilter::stall_inits(&path, &yaml, GENERATION);
+
+    let outcome = PolicyFilter::new(filter_config(path), None).map(drop);
+    drop(stalled);
+    super::pin_host_generation(None);
+
+    let Err(error) = outcome else {
+        panic!("a policy at its cap must be refused");
+    };
+    assert!(
+        error.to_string().contains("still blocked"),
+        "the refusal names the blocked initializations"
+    );
+    assert_eq!(
+        COUNTED_FACTORY_BUILDS.load(Ordering::SeqCst),
+        0,
+        "the refusal comes before any engine installs a host factory"
+    );
+}
+
+/// Registers another kind when dropped, as a host maker's capture might;
+/// holds the kind its maker serves.
+struct RegistersOnDrop(&'static str);
+
+impl Drop for RegistersOnDrop {
+    fn drop(&mut self) {
+        register_secret_provider_factory(
+            "test-host-registered-on-drop",
+            Arc::new(|| Box::new(EchoSecretProviderFactory("test-host-registered-on-drop"))),
+        );
+    }
+}
+
+#[test]
+fn replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // Registered on another thread, so a deadlock fails this test instead of
+    // hanging it.
+    std::thread::spawn(move || {
+        let kind = "test-host-replaced-maker";
+        let capture = RegistersOnDrop(kind);
+        register_secret_provider_factory(
+            kind,
+            Arc::new(move || {
+                // Borrowing the whole value moves it into the maker, not just
+                // the copied field.
+                let held = &capture;
+                Box::new(EchoSecretProviderFactory(held.0))
+            }),
+        );
+        register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+        let _unused = sender.send(());
+    });
+
+    assert!(
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+        "a replaced maker is dropped after the registry lock is released"
+    );
+}
+
+/// Coordination between
+/// [`a_failed_response_engine_init_drops_the_main_engine_off_the_constructor`]
+/// and [`SplitSecretProvider`].
+struct SplitSignals {
+    /// Secret reads so far.
+    reads: usize,
+    /// Set once a provider's destructor has started.
+    dropping: bool,
+    /// Lets blocked reads and destructors return.
+    released: bool,
+}
+
+/// Shared by the split-init test and its provider.
+static SPLIT_SIGNALS: (Mutex<SplitSignals>, std::sync::Condvar) = (
+    Mutex::new(SplitSignals {
+        reads: 0,
+        dropping: false,
+        released: false,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// Lock [`SPLIT_SIGNALS`].
+fn split_signals() -> std::sync::MutexGuard<'static, SplitSignals> {
+    SPLIT_SIGNALS
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A provider whose first read, by the main engine, returns, and whose later
+/// reads, by the response-context engine, block until released. Its
+/// destructor blocks until released too.
+struct SplitSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for SplitSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let first = {
+            let mut state = split_signals();
+            state.reads = state.reads.saturating_add(1);
+            state.reads == 1
+        };
+        if first {
+            return Ok(zeroize::Zeroizing::new(reference.to_owned()));
+        }
+        drop(
+            SPLIT_SIGNALS
+                .1
+                .wait_while(split_signals(), |state| !state.released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        Err(SecretError::Backend {
+            reason: "released after the test".to_owned(),
+        })
+    }
+}
+
+impl Drop for SplitSecretProvider {
+    #[expect(clippy::significant_drop_tightening, reason = "the lock passes into the wait")]
+    fn drop(&mut self) {
+        let (_, wake) = &SPLIT_SIGNALS;
+        let mut state = split_signals();
+        state.dropping = true;
+        wake.notify_all();
+        drop(
+            wake.wait_while(state, |state| !state.released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// Builds [`SplitSecretProvider`].
+struct SplitSecretProviderFactory;
+
+impl SecretProviderFactory for SplitSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-split-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(SplitSecretProvider))
+    }
+}
+
+/// Wait until a [`SplitSecretProvider`] destructor starts, then release
+/// every blocked read and destructor; false if no destructor started.
+fn release_split_providers() -> bool {
+    let (_, wake) = &SPLIT_SIGNALS;
+    let mut state = wake
+        .wait_timeout_while(split_signals(), std::time::Duration::from_secs(10), |state| {
+            !state.dropping
+        })
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0;
+    let dropping = state.dropping;
+    state.released = true;
+    drop(state);
+    wake.notify_all();
+    dropping
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixture: the policy and build thread are the bulk"
+)]
+fn a_failed_response_engine_init_drops_the_main_engine_off_the_constructor() {
+    register_secret_provider_factory(
+        "test-host-split-secrets",
+        Arc::new(|| Box::new(SplitSecretProviderFactory)),
+    );
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        "secrets:
+  providers:
+    host: { kind: test-host-split-secrets }
+  values:
+    host_key: { provider: host, ref: host-value }
+",
+    );
+    let mut config = filter_config(path);
+    config.body_access = BodyAccessMode::ReadWrite;
+    config.init_timeout_secs = 1;
+
+    // Build on another thread so a constructor stuck in the main engine's
+    // destructor fails this test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn(move || {
+        let outcome = PolicyFilter::new(config, None).map(drop).map_err(|e| e.to_string());
+        drop(sender.send(outcome));
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    let dropping = release_split_providers();
+    builder.join().expect("the construction thread does not panic");
+
+    let Ok(outcome) = result else {
+        panic!("construction must return while the main engine's destructor is blocked");
+    };
+    let Err(error) = outcome else {
+        panic!("a stalled response-context engine must fail construction");
+    };
+    assert!(
+        error.contains("did not return within 1s"),
+        "the error names the init deadline"
+    );
+    assert!(dropping, "the main engine is dropped off the constructor");
 }
 
 /// Set once the build thread of the mid-build registration test has built
@@ -5006,6 +5473,87 @@ impl SecretProvider for MarkerEnvProvider {
     }
 }
 
+/// Reads served by [`CountingSecretProvider`].
+static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// A secret provider that counts its reads and returns the reference.
+struct CountingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for CountingSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        RESPONSE_ENGINE_SECRET_READS.fetch_add(1, Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`CountingSecretProvider`] for the response-engine test kind.
+struct CountingSecretProviderFactory;
+
+impl SecretProviderFactory for CountingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-response-engine-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(CountingSecretProvider))
+    }
+}
+
+/// Prepend a `secrets:` block to the policy at `path`.
+fn declare_secrets(path: &str, block: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy");
+    std::fs::write(path, format!("{block}{yaml}")).expect("write policy");
+}
+
+/// Write an inference policy with a response-context engine and secrets
+/// from a counting host provider and a `file` provider under `base_dir`.
+fn write_response_context_secrets_config(base_dir: &std::path::Path) -> (TempDir, String) {
+    register_secret_provider_factory(
+        "test-host-response-engine-secrets",
+        Arc::new(|| Box::new(CountingSecretProviderFactory)),
+    );
+    std::fs::write(base_dir.join("upstream.key"), "file-secret").expect("write secret");
+    let (dir, path) = write_llm_response_context_config(false);
+    let file = file_provider(base_dir);
+    declare_secrets(
+        &path,
+        &format!(
+            "secrets:
+  providers:
+    host: {{ kind: test-host-response-engine-secrets }}
+    local: {{ kind: {file} }}
+  values:
+    host_key: {{ provider: host, ref: host-value }}
+    file_key: {{ provider: local, ref: upstream.key }}
+"
+        ),
+    );
+    (dir, path)
+}
+
+#[test]
+fn declared_secrets_resolve_on_the_response_context_engine() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let (_dir, path) = write_response_context_secrets_config(secrets.path());
+    let filter = build_read_write_filter(path);
+
+    let engine = filter
+        .response_context_engine()
+        .expect("an inference post hook builds a response-context engine");
+    for provider in ["host", "local"] {
+        assert!(
+            matches!(engine.secrets_health(provider), SecretsHealth::Resolved(_)),
+            "the response-context engine resolves `{provider}`"
+        );
+    }
+    assert_eq!(
+        RESPONSE_ENGINE_SECRET_READS.load(Ordering::SeqCst),
+        2,
+        "each engine reads the host secret itself"
+    );
+}
+
 /// Register a kind from inside a build on `owner`'s thread, after the build
 /// took its snapshot, and record that the registration happened.
 fn register_after_snapshot(owner: std::thread::ThreadId) {
@@ -5034,8 +5582,12 @@ fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
         }),
     );
     let (_dir, path) = write_llm_response_context_config(false);
-    let _filter = build_read_write_filter(path);
+    let filter = build_read_write_filter(path);
 
+    assert!(
+        filter.response_context_engine().is_some(),
+        "an inference post hook builds a second engine"
+    );
     assert!(
         MID_BUILD_REGISTERED.load(Ordering::SeqCst),
         "the build must run the registering factory"
@@ -5044,6 +5596,33 @@ fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
         !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
         "every engine installs the registrations the FIPS check counted, not later ones"
     );
+}
+
+#[test]
+fn a_vault_secret_loads_with_a_response_context_engine_in_validation() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        &format!(
+            r#"secrets:
+  providers:
+    vault: {{ kind: {VAULT_PROVIDER} }}
+  values:
+    vault_key: {{ provider: vault, ref: "secret/app#api_key" }}
+"#
+        ),
+    );
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let filter = registry.build_policy(&policy_filter_config(&path))?;
+    let engine = filter
+        .response_context_engine()
+        .expect("validation builds the response-context engine");
+    assert!(
+        !engine.is_initialized(),
+        "validation builds the response-context engine without initializing it"
+    );
+    Ok(())
 }
 
 /// The `x-api-key` value the request phase asserted, if any.

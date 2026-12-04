@@ -78,6 +78,306 @@ use crate::{
 /// Empty request body used for parsing bodyless requests.
 static EMPTY_BODY: Bytes = Bytes::new();
 
+/// Extra wait past `init_timeout_secs` before giving up on the init thread.
+const INIT_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Initialization threads a timed-out caller detached that have not exited
+/// yet, per policy (its source and contents). A blocked synchronous read can
+/// keep one alive indefinitely, and failed reloads are retried, so building
+/// the same policy again is refused while this many remain rather than
+/// stranding another thread on every retry. A changed policy, such as one that
+/// drops the stalled provider, counts separately and can still load. Threads
+/// still within their deadline do not count, so overlapping healthy builds
+/// never refuse each other; builds already running when a cap is reached can
+/// still detach, so a count can exceed it by at most the builds then in flight.
+const MAX_UNFINISHED_INITS: usize = 4;
+
+/// Detached initialization threads across all policies, a ceiling on what
+/// many distinct stalled policies can leave behind.
+const MAX_UNFINISHED_INITS_TOTAL: usize = 32;
+
+/// Detached initialization threads that have not exited, in total and per
+/// policy key.
+struct InitCounts {
+    /// All detached threads.
+    total: usize,
+    /// Detached threads per policy key.
+    per_policy: std::collections::BTreeMap<u64, usize>,
+}
+
+impl InitCounts {
+    /// No detached threads.
+    const fn new() -> Self {
+        Self {
+            total: 0,
+            per_policy: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Detached initialization threads, counted against [`MAX_UNFINISHED_INITS`]
+/// and [`MAX_UNFINISHED_INITS_TOTAL`]. Each ticket's state changes only while
+/// this lock is held, so the counts never miss or double-count a thread that
+/// exits as its caller gives up.
+static UNFINISHED_INITS: std::sync::Mutex<InitCounts> = std::sync::Mutex::new(InitCounts::new());
+
+/// The key a policy's detached initializations are counted under.
+///
+/// `generation` is the host registration generation, so replacing a host
+/// factory under the same kind lets an unchanged policy try again.
+fn init_key(source: &str, yaml: &str, generation: u64) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (source, yaml, generation).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A ticket for one initialization of `yaml` from `source`, or the refusal
+/// when too many earlier ones are still blocked.
+fn admit_init(source: &str, yaml: &str, generation: u64) -> Result<InitTicket, FilterError> {
+    InitTicket::admit(
+        &UNFINISHED_INITS,
+        init_key(source, yaml, generation),
+        MAX_UNFINISHED_INITS,
+        MAX_UNFINISHED_INITS_TOTAL,
+    )
+    .ok_or_else(|| {
+        format!(
+            "policy: {MAX_UNFINISHED_INITS} earlier initializations are still blocked, \
+             for example reading a file on a stalled mount; not starting another"
+        )
+        .into()
+    })
+}
+
+/// Where one initialization thread is in its life.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitState {
+    /// Running, and its caller is waiting.
+    Running,
+    /// Running after its caller gave up waiting.
+    Detached,
+    /// Exited.
+    Done,
+}
+
+/// Lock `mutex`, recovering the value if a holder panicked.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One initialization thread's lifecycle, shared by the caller and the thread.
+struct InitTicket {
+    /// The thread's state, changed only under the `detached` lock.
+    state: Arc<std::sync::Mutex<InitState>>,
+    /// Detached threads that have not exited.
+    detached: &'static std::sync::Mutex<InitCounts>,
+    /// The policy key the thread is counted under once detached.
+    key: u64,
+}
+
+impl InitTicket {
+    /// A ticket for a new thread of the policy `key`, or `None` when `max`
+    /// detached threads of that policy, or `total_max` in all, are still
+    /// running.
+    fn admit(detached: &'static std::sync::Mutex<InitCounts>, key: u64, max: usize, total_max: usize) -> Option<Self> {
+        let counts = lock(detached);
+        let open = counts.total < total_max && counts.per_policy.get(&key).copied().unwrap_or(0) < max;
+        drop(counts);
+        open.then(|| Self {
+            state: Arc::new(std::sync::Mutex::new(InitState::Running)),
+            detached,
+            key,
+        })
+    }
+
+    /// A ticket for a thread whose caller has already returned, counted from
+    /// the start whatever the caps, since refusing it would leave its work on
+    /// that caller.
+    fn detached(detached: &'static std::sync::Mutex<InitCounts>, key: u64) -> Self {
+        let ticket = Self {
+            state: Arc::new(std::sync::Mutex::new(InitState::Running)),
+            detached,
+            key,
+        };
+        ticket.detach();
+        ticket
+    }
+
+    /// The guard the thread holds until it exits.
+    fn exit_guard(&self) -> InitExit {
+        InitExit {
+            state: Arc::clone(&self.state),
+            detached: self.detached,
+            key: self.key,
+        }
+    }
+
+    /// Record that the caller stopped waiting; counts only if still running.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "both locks are held across the state change on purpose"
+    )]
+    fn detach(&self) {
+        let mut counts = lock(self.detached);
+        let mut state = lock(&self.state);
+        if *state == InitState::Running {
+            *state = InitState::Detached;
+            counts.total = counts.total.saturating_add(1);
+            let per = counts.per_policy.entry(self.key).or_insert(0);
+            *per = per.saturating_add(1);
+        }
+    }
+}
+
+/// Held by an initialization thread; dropping it marks the thread exited.
+pub(super) struct InitExit {
+    /// The ticket's shared state.
+    state: Arc<std::sync::Mutex<InitState>>,
+    /// Detached threads that have not exited.
+    detached: &'static std::sync::Mutex<InitCounts>,
+    /// The policy key the thread is counted under once detached.
+    key: u64,
+}
+
+impl Drop for InitExit {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "both locks are held across the state change on purpose"
+    )]
+    fn drop(&mut self) {
+        let mut counts = lock(self.detached);
+        let mut state = lock(&self.state);
+        if *state == InitState::Detached {
+            counts.total = counts.total.saturating_sub(1);
+            if let Some(per) = counts.per_policy.get_mut(&self.key) {
+                *per = per.saturating_sub(1);
+                if *per == 0 {
+                    counts.per_policy.remove(&self.key);
+                }
+            }
+        }
+        *state = InitState::Done;
+    }
+}
+
+/// What an initialization thread sends its caller: the engine on success.
+type InitOutcome<E> = Result<Arc<E>, FilterError>;
+
+/// Run `init` on `engine` while holding `exit`, then hand the engine to the
+/// caller only if `init` succeeded while the caller was still waiting.
+///
+/// Otherwise this thread drops the engine, which can block in a host
+/// provider's destructor, so a caller returning an error never holds the last
+/// reference. Locals drop in reverse order, so binding the guard first keeps
+/// the thread counted until that drop returns.
+fn run_counted<E>(
+    exit: InitExit,
+    engine: Arc<E>,
+    done: &std::sync::mpsc::SyncSender<InitOutcome<E>>,
+    init: impl FnOnce(&E) -> Result<(), FilterError>,
+) {
+    let exit = exit;
+    let engine = engine;
+    let init = init(&engine);
+    // Sending under the state lock orders the result against `detach`: once
+    // the caller has detached, nothing reaches it that it would have to drop.
+    let state = lock(&exit.state);
+    let waiting = *state == InitState::Running;
+    let rejected = match init {
+        Ok(()) if waiting => done.send(Ok(engine)).err().and_then(|unsent| unsent.0.ok()),
+        Ok(()) => Some(engine),
+        Err(error) => {
+            if waiting {
+                let _unused = done.send(Err(error));
+            }
+            Some(engine)
+        },
+    };
+    drop(state);
+    drop(rejected);
+}
+
+/// An engine a build initialized, with the policy key its initialization
+/// was admitted under.
+type Initialized<E> = (Arc<E>, u64);
+
+/// Drop each of `engines` on its own thread, counted as a detached
+/// initialization of its policy until the drop returns.
+///
+/// A failed build calls this for the engines it had already initialized: a
+/// resolved host provider's destructor may block, and the build's error must
+/// still reach its caller. The count makes later builds of a policy whose
+/// engines keep blocking refuse at admission, as a stalled initialization
+/// does.
+fn retire_engines<E: Send + Sync + 'static>(
+    detached: &'static std::sync::Mutex<InitCounts>,
+    engines: Vec<Initialized<E>>,
+) {
+    for (engine, key) in engines {
+        let exit = InitTicket::detached(detached, key).exit_guard();
+        let spawned = std::thread::Builder::new()
+            .name("policy-retire".to_owned())
+            .spawn(move || {
+                drop(engine);
+                drop(exit);
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(
+                target: "policy.filter",
+                %error,
+                "policy: failed to spawn a thread to drop a rejected engine; dropping it here"
+            );
+        }
+    }
+}
+
+/// A test step [`await_init`] runs between its receive timeout and the detach.
+#[cfg(test)]
+type DetachHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`await_init`] between the receive timeout and the detach, so
+    /// a test can send a result inside that window.
+    static BEFORE_DETACH: std::cell::Cell<Option<DetachHook>> = const { std::cell::Cell::new(None) };
+}
+
+/// Wait for an initialization thread's result, detaching it at the deadline.
+fn await_init<E>(
+    outcome: &std::sync::mpsc::Receiver<InitOutcome<E>>,
+    ticket: &InitTicket,
+    init_timeout: std::time::Duration,
+) -> InitOutcome<E> {
+    // The grace lets a yielding provider report its own timeout first.
+    let init = match outcome.recv_timeout(init_timeout.saturating_add(INIT_JOIN_GRACE)) {
+        Ok(init) => init,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_DETACH.take() {
+                hook();
+            }
+            ticket.detach();
+            // A result sent just before the detach is still taken, so an
+            // engine never waits in the channel for this caller to drop it.
+            outcome.try_recv().unwrap_or_else(|_| {
+                Err(format!(
+                    "policy: PolicyEngine::initialize did not return within {}s (init_timeout_secs); \
+                     a plugin or secret provider is blocked, for example reading a file on a stalled mount",
+                    init_timeout.as_secs(),
+                )
+                .into())
+            })
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("policy: PolicyEngine::initialize exited without a result".into())
+        },
+    };
+    // A no-op once the thread has exited; otherwise it now runs detached.
+    ticket.detach();
+    init
+}
+
 /// How a response policy handled the custom extension namespace.
 pub(super) enum ResponseCustomState {
     /// The policy did not return modified extensions.
@@ -290,14 +590,22 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers the `env` secret provider, `vault` (Vault KV v2) in
-/// builds with `policy-builtins` or `policy-secrets-vault`, and every kind
-/// the embedding host adds with `register_secret_provider_factory`; a host
-/// kind replaces a bundled one of the same name. A `secrets:` block naming
-/// any other provider kind, including `file`, fails to load. Vault calls go
-/// through the policy engine's HTTP client, so a Vault at a private address
-/// needs `trusted_private_endpoints`. Secret values are read when the filter
-/// is built, so a changed value takes effect on the next restart.
+/// The filter registers the `env` and `file` secret providers, `vault` (Vault
+/// KV v2) in builds with `policy-builtins` or `policy-secrets-vault`, and
+/// every kind the embedding host adds with `register_secret_provider_factory`;
+/// a host kind replaces a bundled one of the same name. A `secrets:` block
+/// naming any other provider kind fails to load. A `file` provider with
+/// `base_dir` opens each reference beneath that directory and refuses a
+/// symlink that leaves it; relative links inside it, as in a Kubernetes
+/// secret volume, are followed. Without `base_dir`, a reference is any path
+/// the proxy can read, so always set `base_dir`. Vault calls go through the
+/// policy engine's HTTP client, so a Vault at a private address needs
+/// `trusted_private_endpoints`. Secret values are read when the filter
+/// is built, so a changed value takes effect on the next restart. A policy
+/// with an inference post hook builds a second engine for the response,
+/// which reads every declared secret again under its own `init_timeout_secs`:
+/// each build or reload logs in to Vault twice, and either read failing
+/// fails construction.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -558,11 +866,31 @@ impl PolicyFilter {
     }
 
     /// Compile policy and optionally initialize runtime resources.
-    #[expect(clippy::too_many_lines, reason = "linear construction and policy shape validation")]
+    ///
+    /// A build that fails after initializing an engine drops that engine off
+    /// this thread; see [`retire_engines`].
     fn build(
         cfg: PolicyFilterConfig,
         subrequest_connector: Option<SubRequestConnector>,
         validation_only: bool,
+    ) -> Result<Self, FilterError> {
+        let mut initialized = Vec::new();
+        let built = Self::build_engines(cfg, subrequest_connector, validation_only, &mut initialized);
+        // On failure, the build's own references are gone, so these are the
+        // last ones. On success the filter holds the engines too.
+        if built.is_err() {
+            retire_engines(&UNFINISHED_INITS, initialized);
+        }
+        built
+    }
+
+    /// [`Self::build`], recording each engine it initializes in `initialized`.
+    #[expect(clippy::too_many_lines, reason = "linear construction and policy shape validation")]
+    fn build_engines(
+        cfg: PolicyFilterConfig,
+        subrequest_connector: Option<SubRequestConnector>,
+        validation_only: bool,
+        initialized: &mut Vec<Initialized<PolicyEngine>>,
     ) -> Result<Self, FilterError> {
         cfg.validate_context_headers()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
@@ -611,6 +939,12 @@ impl PolicyFilter {
         let yaml = std::fs::read_to_string(&cfg.config_path).map_err(|e| -> FilterError {
             format!("policy: failed to read config_path {}: {e}", cfg.config_path).into()
         })?;
+
+        // Admitted before the engine or any host factory exists, so a refusal
+        // has nothing to drop on this thread.
+        let ticket = (!validation_only)
+            .then(|| admit_init(&cfg.config_path, &yaml, host.generation))
+            .transpose()?;
 
         let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
         let mgr = Arc::new(PolicyEngine::default());
@@ -671,9 +1005,12 @@ impl PolicyFilter {
         if builtin_jwt && let Ok(document) = &parsed {
             super::construction::validate_jwks_sources(&mgr, document)?;
         }
-        if !validation_only {
-            Self::initialize_policy(&mgr, &cfg.config_path, cfg.init_timeout_secs)?;
-        }
+        let mgr = match ticket {
+            Some(ticket) => {
+                Self::initialize_policy(mgr, &cfg.config_path, cfg.init_timeout_secs, &ticket, initialized)?
+            },
+            None => mgr,
+        };
 
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook
@@ -723,6 +1060,7 @@ impl PolicyFilter {
                         (!validation_only).then_some(cfg.init_timeout_secs),
                         Arc::clone(&session_store),
                         &host,
+                        initialized,
                     )
                 })
                 .transpose()?
@@ -807,59 +1145,50 @@ impl PolicyFilter {
     }
 
     /// Run policy initialization on a bounded temporary runtime.
-    #[expect(clippy::too_many_lines, reason = "bounded initialization and panic diagnostics")]
-    fn initialize_policy(manager: &Arc<PolicyEngine>, source: &str, timeout_secs: u64) -> Result<(), FilterError> {
-        // `initialize()` is async. The praxis filter-factory signature
-        // is sync, so we drive init to completion here. We spawn a
-        // dedicated OS thread to build a single-threaded runtime and
-        // call `block_on` there — running `block_on` on the current
-        // thread would panic if any caller (notably `#[tokio::test]`)
-        // already has a runtime attached. Production startup has no
-        // caller runtime; tests do; the thread hop is correct in both.
-        //
-        // The init future is wrapped in `tokio::time::timeout` so a
-        // misbehaving plugin's `initialize()` future can't hang startup
-        // / hot-reload indefinitely. The bundled identity-jwt plugin
-        // already has its own JWKS connect/request timeouts plus
-        // soft-fail-at-boot, so this is defense-in-depth for other
-        // init paths (custom plugins, future hooks) where a future
-        // could legitimately stall.
-        let mgr_for_init = Arc::clone(manager);
+    ///
+    /// `initialize()` is async while the filter factory is sync, so it runs on
+    /// a dedicated thread with its own current-thread runtime: `block_on` on
+    /// the caller's thread would panic under a caller runtime such as
+    /// `#[tokio::test]`. `tokio::time::timeout` bounds a future that yields.
+    /// A provider that blocks the thread in synchronous I/O, such as a `file`
+    /// read on a stalled mount, never yields, so the caller also waits on a
+    /// channel with its own deadline and detaches the thread when it passes.
+    /// The thread owns the engine for the whole attempt and returns it only
+    /// on a success the caller accepts; otherwise the thread drops it, since
+    /// a host provider's destructor may block. At most
+    /// [`MAX_UNFINISHED_INITS`] threads may still be running, so retried
+    /// reloads cannot strand a new blocked thread each time; `ticket` is that
+    /// admission, taken before `manager` was built. An initialized engine is
+    /// also recorded in `initialized`, so a later build failure can retire it.
+    fn initialize_policy(
+        manager: Arc<PolicyEngine>,
+        source: &str,
+        timeout_secs: u64,
+        ticket: &InitTicket,
+        initialized: &mut Vec<Initialized<PolicyEngine>>,
+    ) -> Result<Arc<PolicyEngine>, FilterError> {
         let init_timeout = std::time::Duration::from_secs(timeout_secs);
         let config_path = source.to_owned();
-        let init: Result<(), FilterError> = std::thread::spawn(move || -> Result<(), FilterError> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("policy: failed to build init runtime: {e}"))?;
-            rt.block_on(async move {
-                match tokio::time::timeout(init_timeout, mgr_for_init.initialize()).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", &config_path, &e)),
-                    Err(_) => Err(format!(
-                        "policy: PolicyEngine::initialize timed out after {}s \
-                         (init_timeout_secs); an identity, secret or other init endpoint is likely \
-                         unreachable",
-                        init_timeout.as_secs(),
-                    )
-                    .into()),
-                }
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        let exit = ticket.exit_guard();
+        std::thread::Builder::new()
+            .name("policy-init".to_owned())
+            .spawn(move || {
+                run_counted(exit, manager, &done, |mgr| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_initialize(mgr, &config_path, init_timeout)
+                    }))
+                    .unwrap_or_else(|panic| Err(init_panic_error(&*panic)))
+                });
             })
-        })
-        .join()
-        .map_err(|panic| {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "<no panic message>".to_owned());
-            format!("policy: PolicyEngine::initialize panicked in init thread: {msg}")
-        })?;
-        init
+            .map_err(|e| format!("policy: failed to spawn init thread: {e}"))?;
+        let manager = await_init(&outcome, ticket, init_timeout)?;
+        initialized.push((Arc::clone(&manager), ticket.key));
+        Ok(manager)
     }
 
     /// Load and initialize one PPE view of the policy document, with the host
-    /// factories in `host`.
+    /// factories in `host`, recording an initialized engine in `initialized`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the engine inputs one filter build shares across its engines"
@@ -871,7 +1200,13 @@ impl PolicyFilter {
         init_timeout_secs: Option<u64>,
         session_store: Arc<dyn ppe::SessionStore>,
         host: &super::HostRegistrations,
+        initialized: &mut Vec<Initialized<PolicyEngine>>,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
+        // Admitted before the engine or any host factory exists, so a refusal
+        // has nothing to drop on this thread.
+        let init = init_timeout_secs
+            .map(|timeout_secs| admit_init(source, yaml, host.generation).map(|ticket| (timeout_secs, ticket)))
+            .transpose()?;
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
         if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
@@ -893,10 +1228,12 @@ impl PolicyFilter {
                 format!("policy: load_config_yaml failed for {source}: {error}").into()
             })?;
 
-        if let Some(timeout_secs) = init_timeout_secs {
-            Self::initialize_policy(&manager, source, timeout_secs)?;
+        match init {
+            Some((timeout_secs, ticket)) => {
+                Self::initialize_policy(manager, source, timeout_secs, &ticket, initialized)
+            },
+            None => Ok(manager),
         }
-        Ok(manager)
     }
 
     /// Register a fresh factory from each host plugin registration in `makers`.
@@ -913,10 +1250,39 @@ impl PolicyFilter {
         }
     }
 
+    /// Test accessor for the detached initializations of one policy that
+    /// have not exited.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn detached_inits(source: &str, yaml: &str, generation: u64) -> usize {
+        lock(&UNFINISHED_INITS)
+            .per_policy
+            .get(&init_key(source, yaml, generation))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fill the detached-initialization cap of one policy, as stalled builds
+    /// would; dropping the guards lets those builds exit.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn stall_inits(source: &str, yaml: &str, generation: u64) -> Vec<InitExit> {
+        std::iter::from_fn(|| {
+            let ticket = admit_init(source, yaml, generation).ok()?;
+            ticket.detach();
+            Some(ticket.exit_guard())
+        })
+        .collect()
+    }
+
     /// Test whether the validation filter initialized runtime resources.
     #[cfg(all(test, feature = "policy-builtins"))]
     pub(super) fn engine_is_initialized(&self) -> bool {
         self.mgr.is_initialized()
+    }
+
+    /// Test accessor for the engine the response half dispatches to, if any.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn response_context_engine(&self) -> Option<&PolicyEngine> {
+        self.response_context_mgr.as_deref()
     }
 
     /// Test accessor for the transport installed on the engine.
@@ -2626,6 +2992,41 @@ impl PolicyFilter {
     }
 }
 
+/// Drive `initialize()` to completion under `init_timeout` on a fresh runtime.
+fn run_initialize(
+    manager: &PolicyEngine,
+    config_path: &str,
+    init_timeout: std::time::Duration,
+) -> Result<(), FilterError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("policy: failed to build init runtime: {e}"))?;
+    rt.block_on(async {
+        match tokio::time::timeout(init_timeout, manager.initialize()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", config_path, &e)),
+            Err(_) => Err(format!(
+                "policy: PolicyEngine::initialize timed out after {}s \
+                 (init_timeout_secs); an identity, secret or other init endpoint is likely \
+                 unreachable",
+                init_timeout.as_secs(),
+            )
+            .into()),
+        }
+    })
+}
+
+/// Describe a panic caught on the init thread.
+fn init_panic_error(panic: &(dyn std::any::Any + Send)) -> FilterError {
+    let msg = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<no panic message>".to_owned());
+    format!("policy: PolicyEngine::initialize panicked in init thread: {msg}").into()
+}
+
 /// Whether an inference selector is the bare `*` catch-all.
 fn selector_matches_any_model(selector: &ppe::praxis_policy_core::config::StringOrList) -> bool {
     matches!(
@@ -3719,7 +4120,215 @@ fn inbound_source_header(source: &Credential) -> Option<&str> {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use super::PolicyFilter;
+    use std::sync::Mutex;
+
+    use super::{
+        BEFORE_DETACH, InitCounts, InitTicket, PolicyFilter, await_init, init_key, retire_engines, run_counted,
+    };
+
+    #[test]
+    fn only_detached_initializations_count_against_the_cap() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let healthy: Vec<_> = std::iter::repeat_with(|| InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap())
+            .take(4)
+            .collect();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "threads still within their deadline do not hold the cap"
+        );
+
+        let stuck = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        let stuck_exit = stuck.exit_guard();
+        stuck.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none(),
+            "a detached thread that has not exited holds the cap"
+        );
+
+        let finished = healthy.first().unwrap();
+        drop(finished.exit_guard());
+        finished.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none(),
+            "detaching a thread that already exited does not count twice or free the cap"
+        );
+
+        drop(stuck_exit);
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "the detached thread exiting frees the cap"
+        );
+    }
+
+    #[test]
+    fn a_changed_policy_loads_while_another_one_is_stuck() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let (stalled, corrected) = (1, 2);
+        let stuck = InitTicket::admit(&DETACHED, stalled, 1, 2).unwrap();
+        let stuck_exit = stuck.exit_guard();
+        stuck.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, stalled, 1, 2).is_none(),
+            "the same policy stops spawning threads while its cap is held"
+        );
+        assert!(
+            InitTicket::admit(&DETACHED, corrected, 1, 2).is_some(),
+            "a changed policy counts separately and can load"
+        );
+
+        let other = InitTicket::admit(&DETACHED, corrected, 1, 2).unwrap();
+        let other_exit = other.exit_guard();
+        other.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 3, 1, 2).is_none(),
+            "the total ceiling bounds threads across policies"
+        );
+
+        drop(stuck_exit);
+        drop(other_exit);
+        assert!(
+            InitTicket::admit(&DETACHED, stalled, 1, 2).is_some(),
+            "exited threads free both counts"
+        );
+    }
+
+    #[test]
+    fn a_thread_exiting_as_its_caller_detaches_is_counted_once_at_most() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        for _ in 0..200 {
+            let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+            let exit = ticket.exit_guard();
+            let thread = std::thread::spawn(move || drop(exit));
+            ticket.detach();
+            thread.join().unwrap();
+            assert_eq!(
+                DETACHED.lock().unwrap().total,
+                0,
+                "an exited thread leaves no detached count behind"
+            );
+        }
+    }
+
+    /// Reports when its drop starts, then blocks until released.
+    struct BlockingDrop {
+        dropping: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            // Errors are ignored so a drop after the test gave up cannot panic.
+            let _unused = self.dropping.send(());
+            let _unused = self.release.lock().unwrap().recv();
+        }
+    }
+
+    #[test]
+    fn a_blocking_engine_drop_keeps_the_thread_counted() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let (dropping_tx, dropping) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let engine = std::sync::Arc::new(BlockingDrop {
+            dropping: dropping_tx,
+            release: Mutex::new(release_rx),
+        });
+        let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        let exit = ticket.exit_guard();
+        ticket.detach();
+        let (done, _outcome) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || run_counted(exit, engine, &done, |_| Ok(())));
+
+        // Bounded, so an engine sent to the detached caller fails the test
+        // instead of hanging it; released first so a late worker still exits.
+        let started = dropping.recv_timeout(std::time::Duration::from_secs(10));
+        let held = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none();
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(started.is_ok(), "the worker drops a detached caller's engine");
+        assert!(held, "a thread blocked dropping its engine still holds the cap");
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "the thread exiting frees the cap"
+        );
+    }
+
+    #[test]
+    fn a_retired_engine_drops_off_the_caller_and_holds_the_cap_until_dropped() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let (dropping_tx, dropping) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let engine = std::sync::Arc::new(BlockingDrop {
+            dropping: dropping_tx,
+            release: Mutex::new(release_rx),
+        });
+
+        retire_engines(&DETACHED, vec![(engine, 0)]);
+        let started = dropping.recv_timeout(std::time::Duration::from_secs(10));
+        let held = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none();
+        release.send(()).unwrap();
+
+        assert!(started.is_ok(), "a retiring thread drops the engine");
+        assert!(held, "a thread blocked dropping a retired engine holds the cap");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while DETACHED.lock().unwrap().total > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "the retiring thread exiting frees the cap"
+        );
+    }
+
+    #[test]
+    fn a_replaced_host_factory_gives_an_unchanged_policy_its_own_count() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let original = init_key("policy.yaml", "plugins: []", 1);
+        let replaced = init_key("policy.yaml", "plugins: []", 2);
+        let stuck = InitTicket::admit(&DETACHED, original, 1, usize::MAX).unwrap();
+        stuck.detach();
+
+        assert!(
+            InitTicket::admit(&DETACHED, original, 1, usize::MAX).is_none(),
+            "the same policy and generation stays refused"
+        );
+        assert!(
+            InitTicket::admit(&DETACHED, replaced, 1, usize::MAX).is_some(),
+            "a new registration generation counts separately"
+        );
+        drop(stuck.exit_guard());
+    }
+
+    #[test]
+    fn a_result_sent_before_the_detach_reaches_the_caller() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        let exit = ticket.exit_guard();
+        let engine = std::sync::Arc::new(());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        let worker = std::sync::Arc::clone(&engine);
+        let thread = std::thread::spawn(move || {
+            run_counted(exit, worker, &done, |_| {
+                let _unused = wait.recv();
+                Ok(())
+            });
+            let _unused = sent.send(());
+        });
+        // Let the worker finish after the receive timeout, before the detach.
+        BEFORE_DETACH.set(Some(Box::new(move || {
+            let _unused = go.send(());
+            let _unused = sent_rx.recv_timeout(std::time::Duration::from_secs(10));
+        })));
+
+        let result = await_init(&outcome, &ticket, std::time::Duration::ZERO);
+        thread.join().unwrap();
+
+        assert!(outcome.try_recv().is_err(), "no engine waits in the channel");
+        assert!(
+            result.is_ok_and(|received| std::sync::Arc::ptr_eq(&received, &engine)),
+            "a result sent before the detach reaches the caller, not a timeout"
+        );
+    }
 
     #[test]
     fn snapshot_headers_comma_joins_duplicate_field_lines() {

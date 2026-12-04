@@ -59,10 +59,16 @@ static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicyPluginFactoryFn>>>
 /// The factory is built fresh for each `PolicyFilter`, so it need not be `Clone`
 /// and may capture host state in the closure.
 pub fn register_policy_plugin_factory(kind: impl Into<String>, make: PolicyPluginFactoryFn) {
-    HOST_FACTORIES
+    // Converted and dropped outside the lock: either can run host code that
+    // registers again, which would wait on this lock forever.
+    let kind = kind.into();
+    let mut factories = HOST_FACTORIES
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(kind.into(), make);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let replaced = factories.insert(kind, make);
+    super::bump_host_generation();
+    drop(factories);
+    drop(replaced);
 }
 
 /// A copy of the host registrations, taken once per filter build.
