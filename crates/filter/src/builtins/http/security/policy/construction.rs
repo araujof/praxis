@@ -3,8 +3,9 @@
 
 //! Construction-time refusals for the `policy` filter: `DPoP` issuers without
 //! a fixed external URL, query credentials beside delegation, limiters on a
-//! hook the filter never dispatches, crypto backend failures, and a build that
-//! cannot honor a FIPS requirement.
+//! hook the filter never dispatches, `file` secret providers without
+//! `base_dir`, crypto backend failures, and a build that cannot honor a FIPS
+//! requirement.
 
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
@@ -30,6 +31,9 @@ const DELEGATOR_KIND_PREFIX: &str = "delegator/";
 
 /// `credential.kind` of a query-parameter credential.
 const QUERY_CREDENTIAL_KIND: &str = "query_param";
+
+/// The bundled secret provider kind that reads files.
+pub(super) const FILE_SECRET_KIND: &str = "file";
 
 // -----------------------------------------------------------------------------
 // Trusted proxies
@@ -378,6 +382,44 @@ pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), Fil
     .into())
 }
 
+/// Refuse a bundled `file` secret provider without `base_dir`, which would
+/// read any path; `base_dir: /` opts in to that. A host `file` factory
+/// (`host_file`) defines `base_dir` itself, so it is exempt.
+///
+/// # Errors
+///
+/// Returns a [`FilterError`] naming the provider.
+///
+/// [`FilterError`]: FilterError
+pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: bool) -> Result<(), FilterError> {
+    if host_file {
+        return Ok(());
+    }
+    let unconfined = policy
+        .secrets
+        .providers
+        .iter()
+        .filter(|(_, provider)| {
+            provider.kind == FILE_SECRET_KIND
+                && provider
+                    .settings
+                    .get("base_dir")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_none_or(str::is_empty)
+        })
+        .map(|(name, _)| name.as_str())
+        .min();
+    let Some(name) = unconfined else {
+        return Ok(());
+    };
+    Err(format!(
+        "policy: secret provider '{name}' is a `file` provider without `base_dir`; set \
+         `base_dir` to the directory its references live under, or `base_dir: /` to allow any \
+         path (references are then written relative to `/`)"
+    )
+    .into())
+}
+
 /// Whether a plugin config names a `query_param` credential.
 fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
     config
@@ -403,7 +445,7 @@ mod tests {
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        refuse_fips_blockers, require_dpop_external_base_url,
+        refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
     };
 
     #[test]
@@ -503,6 +545,29 @@ routes:
             error.contains("'per-model'") && error.contains("ratelimit.llm_input"),
             "the refusal must name the plugin and the hook"
         );
+    }
+
+    #[test]
+    fn a_file_secret_provider_needs_base_dir_unless_a_host_replaces_it() {
+        let check = |provider: &str, host_file: bool| {
+            let yaml = format!("secrets:\n  providers:\n    local: {{ kind: file{provider} }}\n");
+            let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+            require_file_secret_base_dir(&parsed, host_file)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let refused = check("", false).expect("a bundled `file` provider without `base_dir` is refused");
+        assert!(refused.contains("'local'"), "the refusal names the provider");
+        assert!(
+            check(", base_dir: \"\"", false).is_some(),
+            "an empty `base_dir` is refused"
+        );
+        assert_eq!(
+            check(", base_dir: /", false),
+            None,
+            "`base_dir: /` is the explicit opt-in"
+        );
+        assert_eq!(check("", true), None, "a host `file` factory defines `base_dir` itself");
     }
 
     #[test]
